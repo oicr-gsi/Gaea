@@ -301,7 +301,7 @@ def update_message_status(database, table, new_status, alias, box, file, column)
     conn.close()
 
    
-def write_qsubs(alias, file, box, workingdir, mem, run_time, host, database, credential_file, table):
+def write_scripts(alias, file, box, workingdir, mem, run_time, host, database, credential_file, table):
     '''
     (str, str, str, str, int, int, str, str, str, str) -> None
         
@@ -312,7 +312,7 @@ def write_qsubs(alias, file, box, workingdir, mem, run_time, host, database, cre
     - alias (str): Alias associated with the file
     - file (str): Path of the file to upload
     - box (str): EGA submission box (ega-box-xxx)
-    - workingdir (str): Path to the workfing direcvtory containing the qsubs 
+    - workingdir (str): Path to the workfing directory containing the job scripts 
     - mem (int): Job memory requirement
     - run_time (int): Job run time requirement
     - host (str): xfer host
@@ -321,72 +321,80 @@ def write_qsubs(alias, file, box, workingdir, mem, run_time, host, database, cre
     - table (str): Name of the table storing the file information
     '''
     
-    
-    
+       
     credentials = extract_credentials(credential_file)
     box_pwd = credentials[box]
     
-    
-    
+     
     if os.path.isdir(workingdir) == False:
         os.makedirs(workingdir, exist_ok=True)
-    qsubdir = os.path.join(workingdir, 'qsubs')
-    os.makedirs(qsubdir, exist_ok=True)
-    logdir = os.path.join(qsubdir, 'log')
+    jobdir = os.path.join(workingdir, 'scripts')
+    os.makedirs(jobdir, exist_ok=True)
+    logdir = os.path.join(workingdir, 'log')
     os.makedirs(logdir, exist_ok=True)
-    
-    # create parallel lists to store the job names and exit codes
-    job_exits, job_names = [], []
-    
-    uploadcmd = "ssh {0} \"lftp -u {1},{2} -e \\\"cd to-encrypt;mput {3};bye;\\\" sftp://inbox.ega-archive.org\""
-    qsubcmd = "qsub -b y -P gsi -l h_vmem={0}g,h_rt={1}:0:0 -N {2} -e {3} -o {3} \"bash {4}\""
     
     # write bash script
     filename = os.path.basename(file)
-    bashscript = os.path.join(qsubdir, alias + '.' + filename + '.upload.sh')
-    with open(bashscript, 'w') as newfile:
-        newfile.write(uploadcmd.format(host, box, box_pwd, file))
-    qsubscript = os.path.join(qsubdir, alias + '.' + filename + '.upload.qsub')
-    jobname = alias + '.upload.' + filename
-    myqsubcmd = qsubcmd.format(mem, run_time, jobname, logdir, bashscript)
-    with open(qsubscript, 'w') as newfile:
-        newfile.write(myqsubcmd)
+        
+    upload_cmd = ['#!/usr/bin/env bash',
+                  '#SBATCH --job-name={0}'.format(alias + '.upload.' + filename),
+                  '#SBATCH --output={0}/%x_%j.out'.format(logdir),
+                  '#SBATCH --error={0}/%x_%j.err'.format(logdir),
+                  '#SBATCH -p prod',
+                  '#SBATCH --time={0}:00:00'.format(run_time),
+                  '#SBATCH --mem={0}G'.format(mem),
+                  "ssh {0} \"lftp -u {1},{2} -e \\\"cd to-encrypt;mput {3};bye;\\\" sftp://inbox.ega-archive.org\"".format(host, box, box_pwd, file)
+                  ] 
+                         
     
-    # launch job and collect job exit status and job name
-    job = subprocess.call(myqsubcmd, shell=True)
-    job_exits.append(job)
-    job_names.append(jobname)
+    bashscript1 = os.path.join(jobdir, alias + '.' + filename + '.upload.sh')
+    with open(bashscript1, 'w') as newfile:
+        newfile.write('\n'.join(upload_cmd))
     
     # update status to uploading
     update_message_status(database, table, 'uploading', alias, box, file, 'status')
     # update error message
     update_message_status(database, table, 'NULL', alias, box, file, 'error')         
     
+       
     # launch check upload job
-    checkcmd = 'sleep 60; module load ega-upload; egaUpload check_upload -w {0} -b {1} -f {2} -db {3} -t {4} -a {5}'.format(workingdir, box, file, database, table, alias)  
-    bashscript2 = os.path.join(qsubdir, alias + '.' + filename + '.check_upload.sh')
+    checkcmd = ['#!/usr/bin/env bash',
+                '#SBATCH --job-name={0}'.format(alias + '.checkupload.' + filename),
+                '#SBATCH --output={0}/%x_%j.out'.format(logdir),
+                '#SBATCH --error={0}/%x_%j.err'.format(logdir),
+                '#SBATCH -p prod',
+                '#SBATCH --time={0}:00:00'.format(run_time),
+                '#SBATCH --mem={0}G'.format(mem),
+                'module load ega-upload; \
+                 egaUpload check_upload -w {0} -b {1} -f {2} -db {3} -t {4} -a {5}'.format(workingdir, box, file, database, table, alias)
+                 
+                 ]
+   
+    bashscript2 = os.path.join(jobdir, alias + '.' + filename + '.check_upload.sh')
     with open(bashscript2, 'w') as newfile:
-        newfile.write(checkcmd)
+        newfile.write('\n'.join(checkcmd) + '\n')
     
-    jobname2 = alias + '.checkupload.' + filename 
-    # launch job when previous job is done
     
-    qsubcmd2 = "qsub -b y -P gsi -hold_jid {0} -l h_vmem={1}g -N {2} -e {3} -o {3} \"bash {4}\"".format(jobname, mem, jobname2, logdir, bashscript2)
-    qsubscript2 = os.path.join(qsubdir, alias + '.' + filename + '.check_upload.qsub')
-    with open(qsubscript2, 'w') as newfile:
-        newfile.write(qsubcmd2)
+    launchcmd = ['#!/usr/bin/env bash',
+                 'set -euo pipefail',
+                 'jid1=$(sbatch --parsable {0})'.format(bashscript1),
+                 'sbatch --dependency=afterok:"${{jid1}}" {0})'.format(bashscript2)
+                 ]              
+
+    launchscript = os.path.join(jobdir, alias + '.' + filename + '.launch_jobs.sh')
+    with open(launchscript, 'w') as newfile:
+        newfile.write('\n'.join(launchcmd) + '\n')
+
+    exit_code = subprocess.run(['bash', launchscript], check=True).returncode
     
-    job = subprocess.call(qsubcmd2, shell=True)
-    # store the exit code (but not the job name)
-    job_exits.append(job)          
-    
-    # check if upload launched properly
-    if not (len(set(job_exits)) == 1 and list(set(job_exits))[0] == 0):
+    if exit_code != 0:
          # record error message, reset status same uploading --> upload
          # update status uploading -- > upload
          update_message_status(database, table, 'upload', alias, box, file, 'status')
          # update error message
          update_message_status(database, table, 'Could not launch upload jobs', alias, box, file, 'error')
+ 
+    
  
 
 
@@ -405,7 +413,9 @@ def get_most_recent_log(logdir):
     if logfiles:
         D = {}
         for i in logfiles:
-            jobnum = int(i[i.rfind('.') + 2:])
+            jobnum = os.path.basename(i)
+            jobnum = jobnum[:jobnum.rfind('.')]
+            jobnum = int(jobnum[jobnum.rfind('_') + 1:])
             if jobnum in D:
                 D[jobnum].append(i)
                 D[jobnum].sort()
@@ -435,7 +445,19 @@ def check_logfiles(outlog, errorlog):
     '''
     
     infile = open(outlog)
-    content_out = infile.read().rstrip()
+    # skip header
+    header = []
+    line = infile.readline()
+    assert line.startswith('=')
+    header.append(line)
+    for line in infile:
+        if line.startswith('='):
+            header.append(line)
+            break
+        else:
+            header.append(line)
+    
+    content_out = infile.read().strip()
     infile.close()
     
     infile = open(errorlog)
@@ -455,7 +477,7 @@ def get_job_exit_status(jobnum):
     '''
     (int) -> str
     
-    Returns the exit code and the error message of a job number after it finished running 
+    Returns the exit code and the job status of a job number after it finished running 
     ('0' indicates a normal, error-free run and '1' or another value inicates an error)
     
     Parameters
@@ -464,22 +486,29 @@ def get_job_exit_status(jobnum):
     '''
     
     try:
-        content = subprocess.check_output('qacct -j {0}'.format(jobnum), shell=True).decode('utf-8').rstrip().split('\n')
+        # make it parsable pipe-delimited, remove header and show only jobid, exit code and state
+        content = subprocess.check_output('sacct -j {0} -P -n --format=JobId,State,ExitCode'.format(jobnum), shell=True).decode('utf-8').rstrip().split('\n')
     except:
         content = ''
             
-    # check if accounting file with job has been found
+    # check exit code and job status    
+    status, exit_code = [], []    
     if content == '':
-        exit_status = '1'
+        exit_status = 1
         error_message = 'cannot check job'        
     else:
         for i in content:
-            if 'exit_status' in i:
-                exit_status = i.split()[-1]
-            elif 'failed' in i:
-                error_message = i.split()[-1]
-    if exit_status == '0':
-        error_message = ''
+            i = i.split('|')
+            status.append(i[1])
+            exit_code.append(int(i[2].split(':')[0]))
+        
+    if all(map(lambda x: x =='COMPLETED', status)) and all(map(lambda x: x == 0 , exit_code)):
+        exit_status = list(set(exit_code))[0]
+        error_message = list(set(status))[0]
+    else:
+        exit_status = 1
+        error_message = ';'.join(list(set(exit_status)))
+        
     return exit_status, error_message
 
 
@@ -556,9 +585,7 @@ def add_file_info(args):
     # add data
     insert_data(args.database, args.table, newdata, column_names)
 
-
-                                 
-
+                 
 def upload_files(args):
     '''
     (str, str, int, str, str, str, int, int) -> None
@@ -597,13 +624,16 @@ def upload_files(args):
     
         # check if uploading is below the allowed quota
         if footprint + upload_size < args.quota:
-            # can upload. write qsubs. launch jobs
+            # can upload. write job scripts. launch jobs
             for i in files:
                 alias = i['alias']
                 workingdir = i['directory']
                 filepath = i['filepath']
                 run_time = i['run_time']
-                write_qsubs(alias, filepath, args.box, workingdir, args.mem, run_time, args.host, args.database, args.credential_file, args.table)
+                write_scripts(alias, filepath, args.box, workingdir, args.mem, run_time, args.host, args.database, args.credential_file, args.table)
+
+
+
 
 
 def check_upload_files(args):
@@ -626,7 +656,7 @@ def check_upload_files(args):
     uploaded = True
     
     # get the log directory
-    logdir = os.path.join(args.workingdir, 'qsubs/log')
+    logdir = os.path.join(args.workingdir, 'log')
     # get the most recent logfiles
     errorlog, outlog = get_most_recent_log(logdir)
 
@@ -640,12 +670,13 @@ def check_upload_files(args):
             
         # get the jobnumber
         jobnum = os.path.basename(outlog)
-        jobnum = jobnum[jobnum.rfind('.')+2:]
+        jobnum = jobnum[:jobnum.rfind('.')]
+        jobnum = int(jobnum[jobnum.rfind('_') + 1:])
         exit_code, error_message = get_job_exit_status(jobnum)
-        if exit_code != '0':
+        if exit_code != 0:
             uploaded = False
     else:
-        exit_code = '1'
+        exit_code = 1
         error_message = 'cannot check log files'
         uploaded = False
     
